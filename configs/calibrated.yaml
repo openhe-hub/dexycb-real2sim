@@ -1,0 +1,12 @@
+gripper:
+  threshold_open: 5.113316535949707
+  threshold_closed: 4.113316535949707
+smoothing:
+  enabled: true
+_meta:
+  n_files: 10
+  n_frames: 690
+  ratio_min: 1.1028398275375366
+  ratio_max: 6.67502498626709
+  ratio_median: 3.9857683181762695
+  ratio_std: 1.0536819696426392

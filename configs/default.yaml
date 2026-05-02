@@ -1,0 +1,25 @@
+lifting:
+  neighborhood_radius: 2     # 5x5 邻域
+  use_seg_mask: true
+  hand_label: 255            # 在 subject-01 上验证: hand 类标签 = 255
+gripper:
+  median_window: 5
+  min_segment_len: 10
+  threshold_open: 6.0        # 占位值; calibrate_thresholds.py 会写 calibrated.yaml 覆盖
+  threshold_closed: 4.5
+smoothing:
+  enabled: false             # Phase 0 设 false; GT 已 MANO-fit smooth, 不需要平滑
+  position:
+    window: 15
+    polyorder: 3
+  rotation:
+    knot_stride: 3
+mapping:
+  ip_parallel_min: 0.30
+hamer:
+  root: ~/zhewen/external/hamer       # HaMeR 仓库根, 需含 _DATA/hamer_ckpts + _DATA/data/mano/MANO_RIGHT.pkl
+  checkpoint_path: null               # null → 用 {root}/_DATA/hamer_ckpts/checkpoints/hamer.ckpt
+  device: cuda
+  bbox_rescale: 2.5                   # MP bbox 周围扩 2.5x 给 HaMeR 上下文 (demo 默认 2.0)
+  mp_min_confidence: 0.3
+fps: 30.0

@@ -1,0 +1,20 @@
+numpy>=1.26,<2          # chumpy (MANO 加载) 不兼容 numpy 2.x
+scipy>=1.15
+h5py>=3.10
+opencv-python==4.10.*
+mediapipe==0.10.14
+pyyaml
+matplotlib
+Pillow
+pytest
+
+# Phase 2 (HaMeR) — 单独装, 不进 pip resolve.
+# torch torchvision  --index-url https://download.pytorch.org/whl/cu121
+# pytorch-lightning timm einops smplx==0.1.28 yacs hydra-core
+# pyrender scikit-image pandas gdown
+# chumpy: pip install --no-build-isolation 'chumpy @ git+https://github.com/mattloper/chumpy'
+# HaMeR repo: git clone https://github.com/geopavlakos/hamer
+#   cd hamer && pip install -e . --no-deps
+#   bash fetch_demo_data.sh  # 6 GB Google Drive
+# MANO: 从 mano.is.tue.mpg.de 注册下 mano_v1_2.zip,
+#   解压取 MANO_LEFT.pkl + MANO_RIGHT.pkl → {hamer_root}/_DATA/data/mano/

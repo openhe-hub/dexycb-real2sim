@@ -1,0 +1,14 @@
+session=20200709_152332 cam=932122060857
+  ycb_ids=[11, 15, 17, 18, 20]  target=17  prompted=[11, 15, 17, 18, 20]
+  SAM seg shape: (74, 480, 640)
+
+ obj_id       tag   mean_iou   p10_iou  mean_cd_mm   p90_cd_mm  gt_med_px  sam_med_px  frames
+     11               0.7510    0.7472        0.26        0.28       1698        1345      74
+     15               0.8369    0.8342        0.69        0.72       1928        1908      74
+     17    TARGET     0.6759    0.6019        1.23        1.80       2116        2603      74
+     18               0.7717    0.7616        0.93        1.32        520         589      74
+     20               0.8089    0.8022        0.89        0.93       5071        4999      74
+
+========== aggregate ==========
+all obj   :  mean IoU 0.7689   p10 0.6398   mean CD 0.80mm   p90 CD 1.24mm
+target    :  mean IoU 0.6759   p10 0.6019   mean CD 1.23mm   p90 CD 1.80mm
