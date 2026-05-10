@@ -116,6 +116,72 @@ def _hamer_forward_one_frame(model, model_cfg, mp_hands, bgr,
     return verts_cam, kpts_cam
 
 
+# DexYCB ycb_id (1-indexed) → models/{folder}/textured_simple.obj.
+# 跟 dex-ycb-toolkit `_YCB_CLASSES` 一致 (避免引入 toolkit dep).
+_YCB_CLASSES = {
+    1: "002_master_chef_can", 2: "003_cracker_box", 3: "004_sugar_box",
+    4: "005_tomato_soup_can", 5: "006_mustard_bottle", 6: "007_tuna_fish_can",
+    7: "008_pudding_box", 8: "009_gelatin_box", 9: "010_potted_meat_can",
+    10: "011_banana", 11: "019_pitcher_base", 12: "021_bleach_cleanser",
+    13: "024_bowl", 14: "025_mug", 15: "035_power_drill", 16: "036_wood_block",
+    17: "037_scissors", 18: "040_large_marker", 19: "051_large_clamp",
+    20: "052_extra_large_clamp", 21: "061_foam_brick",
+}
+
+
+def _build_obj_meshes_dexycb(session_dir: Path, camera: str, dex_ycb_dir: Path,
+                             T: int, meta: dict, grasp_only: bool):
+    """Per-frame trimesh.Trimesh, GT pose_y × YCB CAD → camera frame.
+
+    Returns list[Optional[trimesh.Trimesh]] of length T. None 帧 = pose 缺失
+    或 CAD 找不到. grasp_only=True → 只 grasp target 一个 mesh per frame
+    (跟 contact_mask 用 grasp target seg 一致); False → 多 mesh combine.
+    """
+    import trimesh
+    ycb_ids = list(meta["ycb_ids"])
+    grasp_ind = int(meta["ycb_grasp_ind"])
+    if grasp_only:
+        active_inds = [grasp_ind]
+    else:
+        active_inds = list(range(len(ycb_ids)))
+    cad_cache = {}
+    for oi in active_inds:
+        ycb_id = int(ycb_ids[oi])
+        folder = _YCB_CLASSES.get(ycb_id)
+        if folder is None:
+            raise SystemExit(f"unknown ycb_id={ycb_id} (not in _YCB_CLASSES)")
+        cad_path = dex_ycb_dir / "models" / folder / "textured_simple.obj"
+        if not cad_path.exists():
+            raise SystemExit(f"YCB CAD not found: {cad_path}")
+        cad_cache[oi] = trimesh.load(str(cad_path), force="mesh", process=False)
+
+    cam_dir = session_dir / camera
+    obj_meshes: list = [None] * T
+    for fi in range(T):
+        label_path = cam_dir / f"labels_{fi:06d}.npz"
+        if not label_path.exists():
+            continue
+        label = np.load(label_path)
+        poses = label["pose_y"]    # (num_obj, 3, 4) [R | t] obj→camera
+        meshes_this_frame = []
+        for oi in active_inds:
+            P = poses[oi]
+            if not np.isfinite(P).all() or np.allclose(P, 0):
+                continue
+            T4 = np.eye(4, dtype=np.float64)
+            T4[:3, :4] = P
+            m = cad_cache[oi].copy()
+            m.apply_transform(T4)
+            meshes_this_frame.append(m)
+        if not meshes_this_frame:
+            continue
+        obj_meshes[fi] = (
+            meshes_this_frame[0] if len(meshes_this_frame) == 1
+            else trimesh.util.concatenate(meshes_this_frame)
+        )
+    return obj_meshes
+
+
 def _build_obj_pcd(session_dir, camera, dex_ycb_dir, T,
                    max_points, depth_filter_mm, fps_candidate_limit,
                    sam2_mask_path, gt_ycb_ids):
@@ -214,6 +280,9 @@ def main() -> int:
     ap.add_argument("--thr-open", type=float, default=0.015,
                     help="contact 帧定义阈值 (m): fingertip min_dist < 此值则进 L_contact")
     ap.add_argument("--lambda-contact", type=float, default=1.0)
+    ap.add_argument("--lambda-pen", type=float, default=0.0,
+                    help="L_pen 权重 (Step 6). > 0 + 不传 --sam2-mask 时启用 "
+                         "DexYCB GT pose+CAD 路径. 默认 0 (Step 5 行为).")
     ap.add_argument("--lambda-temp", type=float, default=0.1)
     ap.add_argument("--lbfgs-steps", type=int, default=20)
     ap.add_argument("--window", type=int, default=8)
@@ -312,38 +381,67 @@ def main() -> int:
     n_contact = int(contact_mask.sum())
     print(f"  contact frames (min_dist < {args.thr_open*1000:.1f}mm): {n_contact}/{T}")
 
+    # ----- 4b. Build obj meshes for L_pen (Step 6, GT pose+CAD) -----
+    obj_meshes = None
+    if args.lambda_pen > 0:
+        if args.sam2_mask is not None:
+            print("  [skip] L_pen needs DexYCB GT pose + YCB CAD; "
+                  "running with SAM2 npz, no pose ⇒ disable L_pen")
+        else:
+            obj_meshes = _build_obj_meshes_dexycb(
+                session_dir, args.camera, dex_ycb_dir, T,
+                meta=session_info(session_dir),
+                grasp_only=not args.all_objects,
+            )
+            n_mesh_ok = sum(1 for m in obj_meshes if m is not None)
+            print(f"  obj_meshes built: {n_mesh_ok}/{T} frames")
+
     # ----- 5. Window-batched opt -----
-    # V_init = fingertip keypoint subset (跟 contact_mask 定义一致, SE(3) rigid
-    # 下 keypoint 跟 vertex 等价). fingertip vertex 邻域 (KDTree from canonical
-    # mesh) 在指尖前/后/侧, mean 会把整手推过 obj; min 又收敛信号弱. 直接用
-    # keypoint 4/8 作 V 最干净, 物理上对应 "pinch tip 接触 obj" 语义.
-    V_init_kpts = kpts_cam[:, opt_kpts, :].copy()
+    # V_init = full 778 vertex (camera frame). L_contact 内部用 fingertip_idx
+    # 选每个 opt_kpt 最近 1 vertex (KDTree on canonical mesh, 跟 keypoint 等价).
+    # L_pen (Step 6) 用全 778 vertex 防止整手穿过 obj.
     delta_full = np.zeros((T, 6), dtype=np.float32)
     delta_count = np.zeros(T, dtype=np.int32)
     loss_c = np.zeros(T, dtype=np.float32)
+    loss_p_per = np.zeros(T, dtype=np.float32)
     loss_t_per = np.zeros(T, dtype=np.float32)
 
     if n_contact > 0:
-        V_safe = np.nan_to_num(V_init_kpts, nan=0.0)
+        # Replace NaN verts (detect failure frames) with 0; contact_mask filtered.
+        verts_safe = np.nan_to_num(verts_cam, nan=0.0)
+        # fingertip_idx for L_contact subset: 取 opt_kpts 在 mesh 中各最近 1 vertex
+        ft_idx_for_loss = _compute_fingertip_idx(
+            verts_safe[int(np.where(detect_ok)[0][0])],
+            kpts_cam[int(np.where(detect_ok)[0][0])],
+            fingertip_kpts=tuple(opt_kpts),
+            k_neighbors=1,
+        )
         for w_start in range(0, T, args.stride):
             w_end = min(w_start + args.window, T)
             if w_end - w_start < 2:
                 break
             if not contact_mask[w_start:w_end].any():
                 continue
+            obj_meshes_window = (
+                obj_meshes[w_start:w_end] if obj_meshes is not None else None
+            )
             res = refine_window(
-                V_safe[w_start:w_end],
+                verts_safe[w_start:w_end],
                 obj_pcd[w_start:w_end],
                 contact_mask[w_start:w_end],
                 thr_close=args.thr_close,
                 lambda_contact=args.lambda_contact,
+                lambda_pen=args.lambda_pen,
                 lambda_temp=args.lambda_temp,
                 lbfgs_steps=args.lbfgs_steps,
                 device=args.device,
+                fingertip_idx=ft_idx_for_loss,
+                obj_meshes=obj_meshes_window,
             )
             delta_full[w_start:w_end] += res.delta_se3
             delta_count[w_start:w_end] += 1
             loss_c[w_start:w_end] += res.loss_contact
+            loss_p_per[w_start:w_end] += float(res.loss_pen)
             loss_t_per[w_start:w_end] += float(res.loss_temp)
             if not res.converged:
                 print(f"  WARN: window [{w_start},{w_end}) did not converge "
@@ -352,6 +450,7 @@ def main() -> int:
         cnt = np.maximum(delta_count, 1)[:, None]
         delta_full = delta_full / cnt
         loss_c = loss_c / np.maximum(delta_count, 1)
+        loss_p_per = loss_p_per / np.maximum(delta_count, 1)
         loss_t_per = loss_t_per / np.maximum(delta_count, 1)
 
     # ----- 6. Apply δθ to keypoints, recompute EE pose -----
@@ -368,7 +467,8 @@ def main() -> int:
     run.hoi_delta_se3 = delta_full
     hoi_loss = np.zeros((T, 3), dtype=np.float32)
     hoi_loss[:, 0] = loss_c
-    hoi_loss[:, 2] = loss_t_per   # L_pen 留 0, Step 6 加
+    hoi_loss[:, 1] = loss_p_per
+    hoi_loss[:, 2] = loss_t_per
     run.hoi_loss = hoi_loss
     run.min_hand_obj_dist = min_dist_post.astype(np.float32)
 
@@ -384,6 +484,31 @@ def main() -> int:
         delta_norm = np.linalg.norm(delta_full[c_mask, 3:], axis=-1) * 1000.0
         if delta_norm.size:
             print(f"  |δt| (mm) on contact frames: mean={delta_norm.mean():.2f} max={delta_norm.max():.2f}")
+        # Penetration vertex count pre/post (Step 6 diagnostic)
+        if obj_meshes is not None:
+            refined_verts = _refined_kpts_via_se3(verts_cam, delta_full)
+            pen_pre, pen_post = 0, 0
+            for ti in range(T):
+                if not c_mask[ti] or obj_meshes[ti] is None:
+                    continue
+                m = obj_meshes[ti]
+                vp = verts_cam[ti]
+                vr = refined_verts[ti]
+                if np.isnan(vp).any():
+                    continue
+                try:
+                    sd_pre = m.proximity.signed_distance(vp.astype(np.float64))
+                    sd_post = m.proximity.signed_distance(vr.astype(np.float64))
+                except Exception:
+                    continue
+                pen_pre += int((sd_pre < 0).sum())
+                pen_post += int((sd_post < 0).sum())
+            if pen_pre > 0:
+                pct = (pen_pre - pen_post) / pen_pre * 100.0
+                print(f"  inside-mesh hand vertex count (sum over contact frames): "
+                      f"pre={pen_pre}  post={pen_post}  Δ={pen_post-pen_pre:+d} ({pct:+.1f}%)")
+            else:
+                print(f"  inside-mesh hand vertex count: pre=0 post={pen_post} (no penetration to start)")
     else:
         print("  no contact frames; refined fields = identity / 0")
     return 0

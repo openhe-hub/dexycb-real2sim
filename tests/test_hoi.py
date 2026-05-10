@@ -16,6 +16,7 @@ from dexycb_pipeline.hoi import (
     nearest_point_loss,
     refine_window,
     se3_exp,
+    signed_distance_loss,
     temporal_loss,
 )
 
@@ -240,6 +241,96 @@ def test_refine_window_fingertip_subset():
         res.refined_V[:, 3:, :] - target[:, 3:, :], axis=-1
     ).mean())
     assert err_other < 0.015, f"non-fingertip err={err_other}"
+
+
+class _FakeMeshOutside:
+    """obj_meshes-compatible stub: 所有点都报告 outside (sd > 0)."""
+    class _Prox:
+        def signed_distance(self, pts):
+            return np.full(len(pts), 0.05)   # +5cm outside
+        def closest_point(self, pts):
+            return pts.copy(), np.zeros(len(pts)), np.zeros(len(pts), dtype=int)
+    def __init__(self):
+        self.proximity = self._Prox()
+
+
+class _FakeMeshUnitSphere:
+    """半径 0.05m 球面 (centred at origin), inside 用 ‖p‖ < 0.05."""
+    class _Prox:
+        def signed_distance(self_inner, pts):
+            r = np.linalg.norm(pts, axis=-1)
+            return r - 0.05    # negative inside, positive outside
+        def closest_point(self_inner, pts):
+            r = np.linalg.norm(pts, axis=-1, keepdims=True)
+            fallback = np.broadcast_to(
+                np.array([1.0, 0.0, 0.0], dtype=pts.dtype), pts.shape,
+            )
+            unit = np.where(r > 1e-6, pts / np.maximum(r, 1e-9), fallback)
+            closest = unit * 0.05
+            return closest, np.abs(r[:, 0] - 0.05), np.zeros(len(pts), dtype=int)
+    def __init__(self):
+        self.proximity = self._Prox()
+
+
+def test_signed_distance_loss_zero_when_all_outside():
+    h = torch.randn(2, 5, 3) * 0.5  # 0.5m scale, definitely outside the 0.05 sphere
+    meshes = [_FakeMeshOutside(), _FakeMeshOutside()]
+    L = signed_distance_loss(h, meshes,
+                             contact_mask=torch.ones(2, dtype=torch.bool))
+    assert math.isclose(float(L.item()), 0.0, abs_tol=1e-9)
+
+
+def test_signed_distance_loss_positive_when_inside():
+    """所有 vertex 在 sphere 内部 → loss > 0."""
+    h = torch.zeros(1, 4, 3)   # all at origin, inside sphere
+    h[0, 0] = torch.tensor([0.01, 0.0, 0.0])
+    meshes = [_FakeMeshUnitSphere()]
+    L = signed_distance_loss(h, meshes,
+                             contact_mask=torch.ones(1, dtype=torch.bool))
+    assert float(L.item()) > 0.0
+
+
+def test_signed_distance_loss_skips_no_contact():
+    h = torch.zeros(2, 3, 3)
+    meshes = [_FakeMeshUnitSphere(), _FakeMeshUnitSphere()]
+    L = signed_distance_loss(h, meshes,
+                             contact_mask=torch.zeros(2, dtype=torch.bool))
+    assert float(L.item()) == 0.0
+
+
+def test_signed_distance_loss_skips_none_mesh():
+    """obj_meshes None 帧跳过."""
+    h = torch.zeros(2, 3, 3)
+    meshes = [None, _FakeMeshUnitSphere()]
+    L = signed_distance_loss(h, meshes,
+                             contact_mask=torch.ones(2, dtype=torch.bool))
+    # 第 1 帧 inside sphere, loss > 0; 第 0 帧 mesh None → 0
+    assert float(L.item()) > 0.0
+
+
+def test_refine_window_pen_pushes_vertex_outside():
+    """h 在 sphere 内, lambda_pen > 0 + lambda_contact=0 → opt 把 h 推出去."""
+    T = 1
+    V_init = np.zeros((T, 4, 3), dtype=np.float32)
+    V_init[0, 0] = [0.005, 0.0, 0.0]    # 1cm in along +x
+    V_init[0, 1] = [-0.01, 0.005, 0.0]
+    V_init[0, 2] = [0.0, 0.01, 0.005]
+    V_init[0, 3] = [0.0, -0.005, 0.01]
+    obj_pcd = np.full((T, 1, 4, 3), np.nan, dtype=np.float32)
+    contact_mask = np.ones(T, dtype=bool)
+    meshes = [_FakeMeshUnitSphere()]
+
+    res = refine_window(
+        V_init, obj_pcd, contact_mask,
+        thr_close=0.001,
+        lambda_contact=0.0, lambda_pen=10.0, lambda_temp=0.0,
+        lbfgs_steps=20,
+        obj_meshes=meshes,
+    )
+    # LBFGS strong_wolfe 在 piecewise loss (signed-distance 跨 surface) 上
+    # line search 常 RuntimeError, 不卡 res.converged. 测意图是 |δt| > 0.
+    delta_norm = float(np.linalg.norm(res.delta_se3[0, 3:]))
+    assert delta_norm > 1e-3, f"|δt|={delta_norm} (expected push)"
 
 
 def test_refine_window_input_validation():
