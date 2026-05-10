@@ -87,11 +87,18 @@ def nearest_point_loss(
     contact_mask: torch.Tensor,      # (T,) bool
     thr_close: float,
 ) -> torch.Tensor:
-    """L_contact: 仅 contact 帧, 每个 hand vertex 的 softplus(d_nearest - thr).
+    """L_contact: 仅 contact 帧, mean over hand vertex of ReLU(d - thr)².
+
+    ContactPose 风格 hinge (ReLU²): d ≤ thr → 0, d > thr → 二次惩罚.
+    不用 softplus 因为 softplus(0) = ln(2) ≈ 0.69 不是 0-floor, 会把已经
+    接触的手继续往物体内部推 (实测 142211 上推手 60mm).
+
+    Mean over all input hand vertex. Caller 通过 fingertip_idx (refine_window
+    的 V_for_contact 子集) 选只有指尖接触面的少量 vertex (默认 K=1 per
+    keypoint 即 2 vertex 总), 避免指尖背面 vertex 把整手拉过 obj.
 
     Nearest-point index forward 时 detach (PyTorch min(dim=) 默认就 detach
-    index, 只对距离值 backprop, 这是 nearest-neighbor loss 标准做法).
-    Frames 里 obj_pcd 全 NaN 的跳过.
+    index, 只对距离值 backprop). Frames 里 obj_pcd 全 NaN 的跳过.
     """
     if contact_mask.sum() == 0:
         return torch.zeros((), device=hand_verts.device, dtype=hand_verts.dtype)
@@ -108,9 +115,10 @@ def nearest_point_loss(
         o_valid = o[mask]                              # (Pv, 3)
         diff = h.unsqueeze(1) - o_valid.unsqueeze(0)   # (N, Pv, 3)
         d2 = (diff * diff).sum(dim=-1)                 # (N, Pv)
-        d_min, _ = d2.min(dim=-1)
-        d = torch.sqrt(torch.clamp(d_min, min=1e-12))
-        losses.append(torch.nn.functional.softplus(d - thr_close).mean())
+        d_per_vert, _ = d2.min(dim=-1)                 # (N,) per hand vertex min
+        d = torch.sqrt(torch.clamp(d_per_vert, min=1e-12))
+        excess = torch.clamp(d - thr_close, min=0.0)
+        losses.append((excess * excess).mean())
     if not losses:
         return torch.zeros((), device=hand_verts.device, dtype=hand_verts.dtype)
     return torch.stack(losses).mean()
@@ -145,6 +153,7 @@ def refine_window(
     lbfgs_steps: int = 20,
     lbfgs_max_eval: int = 25,
     device: str = "cpu",
+    fingertip_idx=None,
 ) -> RefineResult:
     """LBFGS 窗口 refine. 非 contact 帧 δθ 也参与 L_temp 但不进 L_contact.
 
@@ -154,6 +163,9 @@ def refine_window(
         contact_mask: (T,) bool, True = 该帧参与 L_contact.
         thr_close, lambda_*, lbfgs_*: opt 超参.
         device: "cpu" | "cuda".
+        fingertip_idx: optional list/array of int — 仅这些 vertex idx 参与
+                       L_contact (e.g. fingertip 邻域). None → V 全部 vertex.
+                       δθ 始终作用在全 V_init 上.
     """
     T, N, _ = V_init.shape
     if obj_pcd.shape[0] != T:
@@ -170,6 +182,10 @@ def refine_window(
     V_t = torch.tensor(V_init.astype(np.float32, copy=False), dtype=dtype, device=device_t)
     obj_t = torch.tensor(obj_flat, dtype=dtype, device=device_t)
     contact_t = torch.tensor(contact_mask, dtype=torch.bool, device=device_t)
+    ft_idx_t = (
+        torch.tensor(np.asarray(fingertip_idx, dtype=np.int64), device=device_t)
+        if fingertip_idx is not None else None
+    )
 
     delta = torch.zeros(T, 6, dtype=dtype, device=device_t, requires_grad=True)
 
@@ -189,7 +205,8 @@ def refine_window(
         omega, t = delta[:, :3], delta[:, 3:]
         R, _ = se3_exp(omega, t)
         V_ref = apply_se3(V_t, R, t)
-        L_c = nearest_point_loss(V_ref, obj_t, contact_t, thr_close)
+        V_for_contact = V_ref if ft_idx_t is None else V_ref[:, ft_idx_t, :]
+        L_c = nearest_point_loss(V_for_contact, obj_t, contact_t, thr_close)
         L_t = temporal_loss(delta)
         loss = lambda_contact * L_c + lambda_temp * L_t
         loss.backward()
@@ -212,6 +229,10 @@ def refine_window(
 
     # Per-frame contact loss for diagnostic (numpy, after optimization).
     per_frame = np.zeros(T, dtype=np.float32)
+    ft_idx_np = (
+        np.asarray(fingertip_idx, dtype=np.int64)
+        if fingertip_idx is not None else None
+    )
     for ti in range(T):
         if not bool(contact_mask[ti]):
             continue
@@ -220,7 +241,8 @@ def refine_window(
         if not mask.any():
             continue
         o_valid = o[mask]
-        diff = V_refined[ti, :, None, :] - o_valid[None, :, :]
+        V_for_diag = V_refined[ti] if ft_idx_np is None else V_refined[ti, ft_idx_np, :]
+        diff = V_for_diag[:, None, :] - o_valid[None, :, :]
         d_min = np.sqrt(np.maximum((diff * diff).sum(-1).min(-1), 1e-24))
         per_frame[ti] = float(np.maximum(d_min - thr_close, 0.0).mean())
 

@@ -87,6 +87,32 @@ def test_roundtrip_with_contact(tmp_path: Path):
     assert np.array_equal(r2.pinch_ratio, run.pinch_ratio)
 
 
+def test_roundtrip_with_hoi_refined(tmp_path: Path):
+    """Step 5 加的 4 个 refined 字段 round-trip."""
+    run = _synth_run(with_contact=True)
+    T = len(run.frame_idx)
+    rng = np.random.default_rng(1)
+    run.position_refined = rng.normal(size=(T, 3)).astype(np.float64)
+    qref = np.zeros((T, 4), dtype=np.float64)
+    qref[:, 3] = 1.0
+    run.quat_refined_xyzw = qref
+    run.hoi_delta_se3 = rng.normal(size=(T, 6)).astype(np.float32) * 0.01
+    run.hoi_loss = rng.uniform(0, 0.05, size=(T, 3)).astype(np.float32)
+
+    out_path = tmp_path / "with_refined.h5"
+    write_h5(out_path, run)
+    r2 = read_h5_as_run(out_path)
+    for k in ("position_refined", "quat_refined_xyzw", "hoi_delta_se3", "hoi_loss"):
+        a, b = getattr(run, k), getattr(r2, k)
+        assert b is not None, f"{k} round-trip lost"
+        assert b.shape == a.shape
+        assert b.dtype == a.dtype
+        assert np.allclose(a, b, atol=1e-6), f"{k} value mismatch"
+    # 老字段不被污染
+    assert np.array_equal(r2.gripper, run.gripper)
+    assert np.array_equal(r2.gripper_contact, run.gripper_contact)
+
+
 def test_old_h5_without_contact_fields_still_reads(tmp_path: Path):
     """模拟 Step 3 之前产物 (无 /handpose/gripper_contact 也无 min_hand_obj_dist).
 

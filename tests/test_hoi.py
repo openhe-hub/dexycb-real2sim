@@ -132,14 +132,16 @@ def test_nearest_point_loss_skips_nan_obj():
 
 
 def test_nearest_point_loss_far_pair_higher_than_close_pair():
-    """同 thr_close 下, 远对 loss > 近对 loss."""
+    """同 thr_close 下, 远对 loss > 近对 loss. ReLU² hinge: 近对 (d ≤ thr) = 0."""
     h_close = torch.tensor([[[0.0, 0.0, 0.0]]])
     h_far = torch.tensor([[[0.05, 0.0, 0.0]]])
     o = torch.tensor([[[0.0, 0.0, 0.0]]])
     mask = torch.tensor([True])
     L_close = float(nearest_point_loss(h_close, o, mask, 0.001).item())
     L_far = float(nearest_point_loss(h_far, o, mask, 0.001).item())
-    assert L_far > L_close + 0.01
+    assert math.isclose(L_close, 0.0, abs_tol=1e-9), f"L_close={L_close} (expected 0 by hinge)"
+    assert L_far > 1e-4
+    assert L_far > L_close
 
 
 # -------- refine_window --------
@@ -211,6 +213,33 @@ def test_refine_window_returns_correct_shapes():
     assert res.loss_contact.shape == (T,)
     assert res.refined_V.dtype == np.float32
     assert res.delta_se3.dtype == np.float32
+
+
+def test_refine_window_fingertip_subset():
+    """fingertip_idx 只让 V[0:3] 进 L_contact, 但 SE(3) 平移把全 V 拉对."""
+    T, N = 2, 10
+    rng = np.random.default_rng(0)
+    target = rng.normal(scale=0.01, size=(T, N, 3)).astype(np.float32)
+    V_init = (target + np.array([0.03, 0.0, 0.0], dtype=np.float32))
+    fingertip_idx = [0, 1, 2]
+    obj_pcd = target[:, fingertip_idx, :].reshape(T, 1, len(fingertip_idx), 3)
+    contact_mask = np.ones(T, dtype=bool)
+
+    res = refine_window(
+        V_init, obj_pcd, contact_mask,
+        thr_close=0.001, lambda_contact=1.0, lambda_temp=0.0,
+        lbfgs_steps=40, fingertip_idx=fingertip_idx,
+    )
+    assert res.converged
+    err_ft = float(np.linalg.norm(
+        res.refined_V[:, fingertip_idx, :] - target[:, fingertip_idx, :], axis=-1
+    ).mean())
+    assert err_ft < 0.015, f"fingertip err={err_ft}"
+    # rigid SE(3) 同步把非 fingertip vertex 也带到 target 附近
+    err_other = float(np.linalg.norm(
+        res.refined_V[:, 3:, :] - target[:, 3:, :], axis=-1
+    ).mean())
+    assert err_other < 0.015, f"non-fingertip err={err_other}"
 
 
 def test_refine_window_input_validation():

@@ -16,6 +16,10 @@ Schema (one file per (session, camera, source) → outputs/{session_id}_{serial}
   /handpose/degraded[N]      bool
   /handpose/gripper_contact[N] uint8    # optional, gripper_source="contact" 时填
   /handpose/min_hand_obj_dist[N] float32 # optional, fingertip→obj pcd min L2 (m)
+  /handpose/position_refined[N,3]   float64  # optional, HOI rigid-SE3 refined
+  /handpose/quat_refined_xyzw[N,4]  float64  # optional, HOI refined quat (xyzw)
+  /handpose/hoi_delta_se3[N,6]      float32  # optional, [omega(3), t(3)] per frame
+  /handpose/hoi_loss[N,3]           float32  # optional, [L_contact, L_pen, L_temp]
   /landmarks_3d/L3_metric[N,21,3] float64
   /landmarks_3d/valid[N,21]  bool
   /objects/seg[N,H,W]        uint8      # optional, SAM2/GD-SAM2 per-frame labels
@@ -70,6 +74,14 @@ class RunOutputs:
     gripper_contact: Optional[np.ndarray] = None     # (N,) uint8
     min_hand_obj_dist: Optional[np.ndarray] = None   # (N,) float32, m, NaN-tolerant
 
+    # HOI rigid-SE3 refine (Step 5 of HOI plan). 仅 refine_hoi.py 后处理写入.
+    # position_refined / quat_refined 是 refined L3 重过 mapping 出的 EE pose;
+    # delta_se3 / loss 是 debug 字段, 用于 viz / 校准.
+    position_refined: Optional[np.ndarray] = None    # (N, 3) float64
+    quat_refined_xyzw: Optional[np.ndarray] = None   # (N, 4) float64
+    hoi_delta_se3: Optional[np.ndarray] = None       # (N, 6) float32 [omega(3), t(3)]
+    hoi_loss: Optional[np.ndarray] = None            # (N, 3) float32 [L_c, L_p, L_t]
+
 
 def write_h5(out_path: Path, run: RunOutputs) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -106,6 +118,18 @@ def write_h5(out_path: Path, run: RunOutputs) -> None:
         if run.min_hand_obj_dist is not None:
             hp.create_dataset("min_hand_obj_dist",
                               data=run.min_hand_obj_dist.astype(np.float32))
+        if run.position_refined is not None:
+            hp.create_dataset("position_refined",
+                              data=run.position_refined.astype(np.float64))
+        if run.quat_refined_xyzw is not None:
+            hp.create_dataset("quat_refined_xyzw",
+                              data=run.quat_refined_xyzw.astype(np.float64))
+        if run.hoi_delta_se3 is not None:
+            hp.create_dataset("hoi_delta_se3",
+                              data=run.hoi_delta_se3.astype(np.float32))
+        if run.hoi_loss is not None:
+            hp.create_dataset("hoi_loss",
+                              data=run.hoi_loss.astype(np.float32))
 
         lm = f.create_group("landmarks_3d")
         lm.create_dataset("L3_metric", data=run.L3_metric.astype(np.float64))
@@ -194,5 +218,13 @@ def read_h5_as_run(path: Path) -> RunOutputs:
                 if "handpose/gripper_contact" in f else None,
             min_hand_obj_dist=f["handpose/min_hand_obj_dist"][...]
                 if "handpose/min_hand_obj_dist" in f else None,
+            position_refined=f["handpose/position_refined"][...]
+                if "handpose/position_refined" in f else None,
+            quat_refined_xyzw=f["handpose/quat_refined_xyzw"][...]
+                if "handpose/quat_refined_xyzw" in f else None,
+            hoi_delta_se3=f["handpose/hoi_delta_se3"][...]
+                if "handpose/hoi_delta_se3" in f else None,
+            hoi_loss=f["handpose/hoi_loss"][...]
+                if "handpose/hoi_loss" in f else None,
         )
     return run
