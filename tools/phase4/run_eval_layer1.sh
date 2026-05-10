@@ -39,7 +39,9 @@ for SESS in "${SESSIONS[@]}"; do
     PYTHONPATH=. .venv/bin/python -m dexycb_pipeline.scripts.refine_hoi \
         --h5 "$H5_PATH" --session "$SESS" --camera "$CAMERA" \
         --dex-ycb-dir "$DEX_YCB" --hamer-root "$HAMER" \
-        --thr-close 0.020 --thr-open 0.080 --lambda-pen 10.0 --device cuda \
+        --hand-source h5-kpts --contact-pcd-source mesh --max-points 256 \
+        --thr-close 0.020 --thr-refine-min 0.020 --thr-open 0.080 \
+        --lambda-pen 0.0 --zero-noncontact-delta --device cpu \
         2>&1 | grep -E 'min_dist median|inside-mesh|contact frames|\|δt\|' | tail -4 \
         || true
 

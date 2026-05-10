@@ -35,6 +35,10 @@ outputs/phase3/real_recordings_*/
 outputs/phase3/real_rgbd_*/
 outputs/simulator/
 
+# Phase 4 viz PNG: 多次实验留下的可视化, 容易堆积; 文档引用的 demo PNG
+# 用 `git add -f outputs/phase4/<name>.png` 显式入库
+outputs/phase4/*.png
+
 # Temp
 *.tmp
 *.bak
