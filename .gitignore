@@ -28,6 +28,13 @@ Thumbs.db
 *.h5
 outputs/h5/
 
+# Real-recording / simulator outputs (regenerable, mix large npz/ply/ttt
+# with small mp4/json — keep the whole subtree out of the repo)
+outputs/phase2/real_recordings_*/
+outputs/phase3/real_recordings_*/
+outputs/phase3/real_rgbd_*/
+outputs/simulator/
+
 # Temp
 *.tmp
 *.bak

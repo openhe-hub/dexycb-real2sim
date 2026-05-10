@@ -129,6 +129,16 @@ python tools/phase3/eval_sam2_vs_gt.py \
     --sam2-mask outputs/phase3/sam2/SESSION_CAMERA_sam2.npz \
     --depth-filter-mm 50
 
+# Optional: fold an existing SAM2/GD-SAM2 mask into the main H5
+python -m dexycb_pipeline.scripts.extract_pose \
+    --session SUBJECT/SESSION \
+    --camera CAMERA_SERIAL \
+    --source gt \
+    --dex-ycb-dir /path/to/dex-ycb-data \
+    --config configs/default.yaml \
+    --sam2-mask outputs/phase3/sam2/SESSION_CAMERA_sam2.npz \
+    --out outputs/
+
 # Tests
 pytest tests/ -v
 ```
@@ -143,6 +153,11 @@ pytest tests/ -v
 |---|---|---|
 | `landmarks_3d/L3_metric` | `[T, 21, 3]` | 21 个手部关键点 (m, camera frame) |
 | `landmarks_3d/valid` | `[T, 21]` | 有效掩膜 |
+| `objects/seg` | `[T, H, W]` | 可选: SAM2/GD-SAM2 per-frame label mask |
+| `objects/object_ids` | `[K]` | 可选: mask/pcd 中的物体 id |
+| `objects/pcd_points` | `[T, K, P, 3]` | 可选: 每帧每物体 camera-frame 点云, NaN padding |
+| `objects/pcd_valid` | `[T, K, P]` | 可选: `pcd_points` 的 padding mask |
+| `objects/pcd_counts` | `[T, K]` | 可选: depth filter 后、padding 前的点数 |
 | `handpose/quat_xyzw` | `[T, 4]` | EE 旋转 |
 | `handpose/position` | `[T, 3]` | EE 位置 (m) |
 | `handpose/gripper` | `[T]` | 0/1 二值 |
@@ -173,3 +188,5 @@ Phase 3 物体点云的 H5 schema 还在设计中, 当前 `outputs/phase3/sam2/`
 ## Documentation
 
 详细设计 + 实验日志 + 数字 + 踩坑见 [`docs/dexycb_pipeline.md`](docs/dexycb_pipeline.md).
+
+CoppeliaSim 点云导入见 [`docs/simulator.md`](docs/simulator.md).
