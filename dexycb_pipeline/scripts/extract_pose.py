@@ -51,6 +51,7 @@ def _load_config(config_path: Path, dex_ycb_dir: Path,
     hamer_ckpt = hamer.get("checkpoint_path")
     objects = cfg_dict.get("objects") or {}
     sam2_mask_path = objects.get("sam2_mask_path")
+    contact = cfg_dict.get("contact") or {}
 
     return PipelineConfig(
         dex_ycb_dir=dex_ycb_dir,
@@ -75,6 +76,11 @@ def _load_config(config_path: Path, dex_ycb_dir: Path,
         object_depth_filter_mm=float(objects.get("depth_filter_mm", 50.0)),
         object_max_points=int(objects.get("max_points", 1024)),
         object_fps_candidate_limit=int(objects.get("fps_candidate_limit", 4096)),
+        gripper_source=str(contact.get("source", "ratio")),
+        contact_thr_close=float(contact.get("thr_close", 0.008)),
+        contact_thr_open=float(contact.get("thr_open", 0.015)),
+        contact_min_seg_len=int(contact.get("min_seg_len", 8)),
+        contact_fingertip_kpts=tuple(int(i) for i in contact.get("fingertip_kpts", (4, 8))),
     )
 
 
@@ -100,6 +106,16 @@ def main() -> int:
                     help="覆盖 objects.depth_filter_mm")
     ap.add_argument("--object-max-points", type=int, default=None,
                     help="覆盖 objects.max_points")
+    ap.add_argument("--gripper-source", default=None,
+                    choices=("ratio", "contact"),
+                    help="覆盖 contact.source. contact 模式必须配 --sam2-mask "
+                         "或 config 里的 objects.sam2_mask_path")
+    ap.add_argument("--contact-thr-close", type=float, default=None,
+                    help="覆盖 contact.thr_close (m)")
+    ap.add_argument("--contact-thr-open", type=float, default=None,
+                    help="覆盖 contact.thr_open (m)")
+    ap.add_argument("--contact-min-seg-len", type=int, default=None,
+                    help="覆盖 contact.min_seg_len")
     args = ap.parse_args()
 
     dex_ycb_dir = Path(args.dex_ycb_dir).expanduser().resolve()
@@ -122,6 +138,14 @@ def main() -> int:
         cfg.object_depth_filter_mm = float(args.object_depth_filter_mm)
     if args.object_max_points is not None:
         cfg.object_max_points = int(args.object_max_points)
+    if args.gripper_source is not None:
+        cfg.gripper_source = args.gripper_source
+    if args.contact_thr_close is not None:
+        cfg.contact_thr_close = float(args.contact_thr_close)
+    if args.contact_thr_open is not None:
+        cfg.contact_thr_open = float(args.contact_thr_open)
+    if args.contact_min_seg_len is not None:
+        cfg.contact_min_seg_len = int(args.contact_min_seg_len)
     out_path = out_dir / "h5" / args.source / f"{session_dir.name}_{args.camera}_{args.source}.h5"
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -130,6 +154,10 @@ def main() -> int:
         print(f"  objects from {cfg.object_sam2_mask_path} "
               f"(max_points={cfg.object_max_points}, "
               f"depth_filter={cfg.object_depth_filter_mm:g}mm)")
+    if cfg.gripper_source == "contact":
+        print(f"  gripper_source=contact (thr=[{cfg.contact_thr_close*1000:.1f},"
+              f"{cfg.contact_thr_open*1000:.1f}]mm, min_seg_len={cfg.contact_min_seg_len}, "
+              f"fingertip_kpts={cfg.contact_fingertip_kpts})")
     run = run_one(session_dir, args.camera, args.source, cfg)
     print(f"  N frames={len(run.frame_idx)}, valid={int(run.valid.sum())}/{len(run.valid)}, "
           f"degraded={int(run.degraded.sum())}")
@@ -139,6 +167,12 @@ def main() -> int:
         total = int(counts.size)
         print(f"  objects={run.objects.object_ids.tolist()} "
               f"pcd_nonempty={nonempty}/{total}")
+    if run.gripper_contact is not None:
+        nan_n = int(np.isnan(run.min_hand_obj_dist).sum())
+        finite = run.min_hand_obj_dist[~np.isnan(run.min_hand_obj_dist)]
+        med_mm = float(np.median(finite)) * 1000.0 if finite.size else float("nan")
+        print(f"  gripper_contact closed={int(run.gripper_contact.sum())}/{len(run.gripper_contact)} "
+              f"min_dist median={med_mm:.2f}mm NaN-frames={nan_n}")
 
     # source=mediapipe / hamer 时配对 GT eval.
     if args.source in ("mediapipe", "hamer"):

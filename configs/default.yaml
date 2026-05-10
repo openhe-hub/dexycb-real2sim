@@ -28,4 +28,11 @@ objects:
   depth_filter_mm: 50.0                # |z - median(z)| 过滤, 去掉边缘背景/手部误包含点
   max_points: 1024                     # 每帧每物体输出固定上限, H5 中 NaN padding
   fps_candidate_limit: 4096            # 大 mask 先确定性降到候选集再 farthest-point sample
+contact:
+  source: ratio                        # ratio (default, 不变) | contact (启用 distance gripper)
+  thr_close: 0.008                     # m, fingertip→obj 最近距离 < 此值 → close (default 8mm,
+                                       #    适合 778-vertex fingertip 邻域; keypoint-only 输入需放宽)
+  thr_open: 0.015                      # m, > 此值 → open. close < open. deadband 内保持 state.
+  min_seg_len: 8                       # 帧, 短于此长度的 binary segment 被前段值替代
+  fingertip_kpts: [4, 8]               # MediaPipe keypoint idx (拇指尖, 食指尖)
 fps: 30.0

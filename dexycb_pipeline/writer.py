@@ -14,6 +14,8 @@ Schema (one file per (session, camera, source) → outputs/{session_id}_{serial}
   /handpose/gripper[N]       uint8
   /handpose/pinch_ratio[N]   float32    # 原始 pre-threshold
   /handpose/degraded[N]      bool
+  /handpose/gripper_contact[N] uint8    # optional, gripper_source="contact" 时填
+  /handpose/min_hand_obj_dist[N] float32 # optional, fingertip→obj pcd min L2 (m)
   /landmarks_3d/L3_metric[N,21,3] float64
   /landmarks_3d/valid[N,21]  bool
   /objects/seg[N,H,W]        uint8      # optional, SAM2/GD-SAM2 per-frame labels
@@ -64,6 +66,10 @@ class RunOutputs:
     pos_err_m: Optional[np.ndarray] = None    # (N,) float64
     rot_err_deg: Optional[np.ndarray] = None  # (N,) float64
 
+    # Contact-based gripper (Step 3 of HOI plan). 仅 gripper_source="contact" 填.
+    gripper_contact: Optional[np.ndarray] = None     # (N,) uint8
+    min_hand_obj_dist: Optional[np.ndarray] = None   # (N,) float32, m, NaN-tolerant
+
 
 def write_h5(out_path: Path, run: RunOutputs) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -94,6 +100,12 @@ def write_h5(out_path: Path, run: RunOutputs) -> None:
         hp.create_dataset("gripper", data=run.gripper.astype(np.uint8))
         hp.create_dataset("pinch_ratio", data=run.pinch_ratio.astype(np.float32))
         hp.create_dataset("degraded", data=run.degraded.astype(bool))
+        if run.gripper_contact is not None:
+            hp.create_dataset("gripper_contact",
+                              data=run.gripper_contact.astype(np.uint8))
+        if run.min_hand_obj_dist is not None:
+            hp.create_dataset("min_hand_obj_dist",
+                              data=run.min_hand_obj_dist.astype(np.float32))
 
         lm = f.create_group("landmarks_3d")
         lm.create_dataset("L3_metric", data=run.L3_metric.astype(np.float64))
@@ -178,5 +190,9 @@ def read_h5_as_run(path: Path) -> RunOutputs:
             objects=objects,
             pos_err_m=f["eval/pos_err_m"][...] if "eval/pos_err_m" in f else None,
             rot_err_deg=f["eval/rot_err_deg"][...] if "eval/rot_err_deg" in f else None,
+            gripper_contact=f["handpose/gripper_contact"][...]
+                if "handpose/gripper_contact" in f else None,
+            min_hand_obj_dist=f["handpose/min_hand_obj_dist"][...]
+                if "handpose/min_hand_obj_dist" in f else None,
         )
     return run

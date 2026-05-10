@@ -13,6 +13,7 @@ from typing import Optional, Tuple
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from .contact import distance_to_gripper, min_hand_obj_dist_per_frame
 from .detection import DetectorOutput, HaMeRDetector, MediaPipeAndLift, from_labels_npz
 from .loader import iter_frames
 from .mapping import (
@@ -65,6 +66,16 @@ class PipelineConfig:
     object_depth_filter_mm: float = 50.0
     object_max_points: int = 1024
     object_fps_candidate_limit: int = 4096
+
+    # Contact-based gripper (Step 3). gripper_source="contact" 替换 pinch_ratio
+    # gripper, 用 fingertip → object pcd 最近距离 + hysteresis. 旧 /handpose/gripper
+    # (ratio path) 仍然写, 新字段 /handpose/{gripper_contact, min_hand_obj_dist}
+    # 在 contact 模式下额外写, 主 H5 兼容旧消费者.
+    gripper_source: str = "ratio"
+    contact_thr_close: float = 0.008
+    contact_thr_open: float = 0.015
+    contact_min_seg_len: int = 8
+    contact_fingertip_kpts: Tuple[int, ...] = (4, 8)
 
 
 def _pick_detector(source: str, cfg: PipelineConfig):
@@ -216,6 +227,32 @@ def run_one(session_dir: Path, camera_serial: str, source: str,
     # wxyz convenience copy.
     quat_wxyz = np.column_stack([quat_xyzw[:, 3], quat_xyzw[:, :3]])
 
+    # Contact-based gripper (Step 3 of HOI plan). 仅 cfg.gripper_source="contact"
+    # 时计算并写入主 H5; 旧 ratio 路径输出的 /handpose/gripper 保持 bit-identical.
+    gripper_contact_arr = None
+    min_hand_obj_dist_arr = None
+    if cfg.gripper_source == "contact":
+        if objects is None:
+            raise ValueError(
+                "gripper_source='contact' requires object pcd; "
+                "set objects.sam2_mask_path or pass --sam2-mask"
+            )
+        fingertip = L3_stack[:, list(cfg.contact_fingertip_kpts), :].astype(np.float32)
+        min_hand_obj_dist_arr = min_hand_obj_dist_per_frame(
+            fingertip, objects.pcd_points,
+        )
+        gripper_contact_arr = distance_to_gripper(
+            min_hand_obj_dist_arr, valid,
+            thr_close=cfg.contact_thr_close,
+            thr_open=cfg.contact_thr_open,
+            min_seg_len=cfg.contact_min_seg_len,
+        )
+    elif cfg.gripper_source != "ratio":
+        raise ValueError(
+            f"unknown gripper_source: {cfg.gripper_source!r} "
+            f"(expected 'ratio' or 'contact')"
+        )
+
     return RunOutputs(
         session_id=session_id,
         camera_serial=camera_serial,
@@ -236,6 +273,8 @@ def run_one(session_dir: Path, camera_serial: str, source: str,
         L3_metric=L3_stack,
         L3_valid=L3_valid_stack,
         objects=objects,
+        gripper_contact=gripper_contact_arr,
+        min_hand_obj_dist=min_hand_obj_dist_arr,
     )
 
 
