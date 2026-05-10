@@ -160,6 +160,79 @@ SVD 失败 throw `LinAlgError`.
 修: `_recompute_ee_pose` pre-check `np.isnan(L3).any()` + R 输出 NaN 也 skip,
 保留 identity R + NaN position. 已加 fix.
 
+## Layer 1 验证: refined kpts vs DexYCB GT
+
+跑完 7 step 之后做的第一层量化验证, 拿 DexYCB `frame.joint_3d_gt[21,3]`
+(MANO-fit GT, camera frame meters) 跟 raw HaMeR L3_metric / refined kpts
+逐 keypoint 算 L2 err.
+
+工具:
+- `tools/phase4/eval_hoi_vs_gt.py` — 单 session, 出 JSON + console table
+- `tools/phase4/run_eval_layer1.sh` — batch 8 session refine + eval + 汇总
+- 8 个 `outputs/phase4/eval_layer1/eval_<session>.json` — 完整数字
+
+8 个 cam `836212060125` source=hamer session, refine 用
+`--thr-close 0.020 --thr-open 0.080 --lambda-pen 10.0`:
+
+| session | T | refine-active | wrist Δ | thumb_tip Δ | index_tip Δ | 21-mean Δ | active-frame 21-mean Δ |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 20200709_142211 | 72 | 60 | +52.56 | +53.91 | +56.86 | **+53.07** | +57.49 |
+| 20200709_142853 | 74 | 62 | +27.25 | +27.49 | +28.01 | **+26.54** | +27.45 |
+| 20200709_144658 | 74 | 28 | -13.03 | -12.37 | -13.60 | **-12.89 ↓** | -21.71 |
+| 20200709_144929 | 72 | 44 | +0.20 | -1.01 | +1.75 | **-0.19** | -0.26 |
+| 20200709_145446 | 74 | 54 | +24.92 | +21.35 | +27.74 | **+25.27** | +28.50 |
+| 20200709_145915 | 72 | 60 | +24.44 | +24.04 | +23.86 | **+24.32** | +25.53 |
+| 20200709_152332 | 74 | 0 | +0.00 | +0.00 | +0.00 | **+0.00** | n/a |
+| 20200709_153506 | 74 | 58 | -32.91 | -33.27 | -32.33 | **-33.91 ↓** | -40.93 |
+| **AVG** | | | **+10.43** | **+10.02** | **+11.54** | **+10.27** | **+10.87** |
+
+(Δ in mm; >0 = refined 比 raw 离 GT 更远; ↓ = refine 减 GT err)
+
+### 判定: HOI refine 在 DexYCB 上整体 net negative
+
+- 平均所有 keypoint 的 GT err 增加 +10mm (from raw ~16mm to refined ~26mm)
+- 5/8 session net negative (refine 把 HaMeR 准的 hand 拉远)
+- 2/8 session net positive (144658, 153506: raw err 高 80+ mm, refine 同时
+  拉近 obj 和 GT)
+- 1/8 session refine inactive (152332: thumb_tip 全程离 obj > 80mm)
+- 所有 21 keypoint Δ 均匀 (+25-33mm 范围) — 符合 SE(3) rigid 整手平移的预期,
+  没有 articulated 改善
+
+### 物理解释
+
+HaMeR 本身 (raw err 16mm) 比 "thumb_tip 应贴 obj 表面" 这个 contact heuristic
+更准. SAM2 出的 obj_pcd 表面位置有 30-70mm 误差累积 (depth filter + mask
+边缘), refine 朝错位的 obj 表面拉手 → 恶化 GT err.
+
+### 两个 caveat (不能急着否定 refine)
+
+1. **DexYCB 是 HaMeR 主场**: HaMeR 训练数据跟 DexYCB 同 distribution,
+   raw err 才能压到 16mm. 在 lab 实采 (新相机角度 / 光照 / 手型) raw err
+   通常 30-50mm, refine 那时**可能** net positive. 这个 plan 一开始就是冲
+   lab 实采去的, DexYCB 只是 prototype. **lab 实采上重测是 follow-up 必做**.
+2. **算法本身没错**: 144658 / 153506 两个 session refine 让 err 减少 13/34mm
+   — 算法能 work, 只是 default trigger 太广. 加 selective trigger
+   (e.g. "raw L3 自洽性差 / HaMeR ViT confidence 低 / inter-frame jitter 大"
+   才 refine) 可能救回来.
+
+### 对 paper 的影响
+
+- **Contact gripper (Step 1-3)** 不依赖 hand pose 精度, 独立 binary 信号,
+  Layer 1 数字不影响, 仍可写主 contribution.
+- **HOI refine (Step 4-7)** 不该作为 IP 训练主路径 push, 应当 demote 到
+  "exploratory ablation" 章节, 并附 Layer 1 数字 + caveat.
+- abstract 不能 claim "joint HOI optimization improves hand pose accuracy"
+  — 数据不支持.
+- 跨 repo IP A/B 暂时不跑 +HOI refine 这一档, 省训练成本.
+
+### Follow-up 该跑的实验
+
+1. 在 GT object pose + GT object surface 上跑 refine (排除 SAM2 obj pcd 噪音
+   作为变量) → 看 refine 算法本身在 noise-free 输入下能否改善
+2. 在 lab 实采上跑 refine vs raw (没 GT, 但可看 IP success rate)
+3. Selective trigger: 用 HaMeR confidence / inter-frame jitter / raw L3 自洽性
+   决定单帧是否 refine, 而不是无条件对所有 contact 帧 refine
+
 ## 下一步 / 范围之外
 
 - **下游 IP A/B 训练**: 跨 repo, 不在本 plan. 完成本文 milestone 后 IP 项目
