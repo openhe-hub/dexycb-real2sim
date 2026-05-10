@@ -1,0 +1,235 @@
+"""Rigid SE(3) hand-pose refinement with contact + temp losses.
+
+Step 4 of HOI plan. 优化变量是 per-frame 6-dof rigid transform δθ ∈ se(3),
+作用在 hand vertex 上做整体平移旋转, 不动 MANO articulation. 不需要可微
+MANO, 不引 pytorch3d.
+
+短窗口 batched: T=8 帧一组, stride=4 (调用方负责切窗); LBFGS 20 step per
+window. 单边 refine: object pose (来自 SAM2 pcd 或 GT) 不动.
+
+Loss:
+    L_total = λ_c · L_contact(δθ)        + λ_t · L_temp(δθ)
+    Step 6 加: + λ_p · L_pen(δθ, mesh)
+
+L_contact = mean over contact frames of mean over all hand_verts of
+            softplus(min_dist(v(δθ), obj_pcd) - thr_close).
+            nearest-point index forward 时 detach (标准 NN-loss).
+
+L_temp = mean over t of ‖δθ_t - δθ_{t-1}‖²  (sum over 6 dof)
+
+API:
+    se3_exp(omega, t)             axis-angle Rodrigues → R, t
+    apply_se3(V, R, t)            (T,N,3) under (T,3,3)+(T,3)
+    nearest_point_loss(...)       L_contact
+    temporal_loss(delta_se3)      L_temp
+    refine_window(...)            LBFGS loop, 返回 RefineResult
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Tuple
+
+import numpy as np
+import torch
+
+
+def se3_exp(omega: torch.Tensor, t: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Rodrigues axis-angle → rotation matrix.
+
+    Args:
+        omega: (..., 3) rotation vector (axis × angle).
+        t:     (..., 3) translation (passthrough).
+
+    Returns:
+        R:     (..., 3, 3) rotation matrix.
+        t:     (..., 3) same as input.
+
+    R = I + sin(θ)·K̂ + (1 - cos(θ))·K̂²
+        K̂ = [k]× ; k = ω/θ (单位轴); θ = ‖ω‖
+    """
+    *bdims, _ = omega.shape
+    theta = torch.linalg.vector_norm(omega, dim=-1, keepdim=True)
+    theta_safe = torch.clamp(theta, min=1e-8)
+    k = omega / theta_safe
+
+    zero = torch.zeros(*bdims, device=omega.device, dtype=omega.dtype)
+    K = torch.stack([
+        torch.stack([zero,        -k[..., 2],  k[..., 1]], dim=-1),
+        torch.stack([k[..., 2],   zero,       -k[..., 0]], dim=-1),
+        torch.stack([-k[..., 1],  k[..., 0],   zero      ], dim=-1),
+    ], dim=-2)  # (..., 3, 3)
+
+    sin_t = torch.sin(theta).unsqueeze(-1)
+    cos_t = torch.cos(theta).unsqueeze(-1)
+    eye = torch.eye(3, device=omega.device, dtype=omega.dtype).expand(*bdims, 3, 3)
+
+    R = eye + sin_t * K + (1.0 - cos_t) * (K @ K)
+    return R, t
+
+
+def apply_se3(V: torch.Tensor, R: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+    """V_refined = R @ V + t (per frame).
+
+    Args:
+        V: (T, N, 3)  hand vertex per frame.
+        R: (T, 3, 3)  rotation per frame.
+        t: (T, 3)     translation per frame.
+
+    Returns:
+        (T, N, 3) refined vertex.
+    """
+    return torch.einsum("tnk,tjk->tnj", V, R) + t.unsqueeze(1)
+
+
+def nearest_point_loss(
+    hand_verts: torch.Tensor,        # (T, N, 3)
+    obj_pcd_padded: torch.Tensor,    # (T, P, 3) NaN-padded (合并多 K 物体)
+    contact_mask: torch.Tensor,      # (T,) bool
+    thr_close: float,
+) -> torch.Tensor:
+    """L_contact: 仅 contact 帧, 每个 hand vertex 的 softplus(d_nearest - thr).
+
+    Nearest-point index forward 时 detach (PyTorch min(dim=) 默认就 detach
+    index, 只对距离值 backprop, 这是 nearest-neighbor loss 标准做法).
+    Frames 里 obj_pcd 全 NaN 的跳过.
+    """
+    if contact_mask.sum() == 0:
+        return torch.zeros((), device=hand_verts.device, dtype=hand_verts.dtype)
+
+    losses = []
+    for t in range(hand_verts.shape[0]):
+        if not bool(contact_mask[t]):
+            continue
+        h = hand_verts[t]                              # (N, 3)
+        o = obj_pcd_padded[t]                          # (P, 3)
+        mask = ~torch.isnan(o[:, 0])
+        if mask.sum() == 0:
+            continue
+        o_valid = o[mask]                              # (Pv, 3)
+        diff = h.unsqueeze(1) - o_valid.unsqueeze(0)   # (N, Pv, 3)
+        d2 = (diff * diff).sum(dim=-1)                 # (N, Pv)
+        d_min, _ = d2.min(dim=-1)
+        d = torch.sqrt(torch.clamp(d_min, min=1e-12))
+        losses.append(torch.nn.functional.softplus(d - thr_close).mean())
+    if not losses:
+        return torch.zeros((), device=hand_verts.device, dtype=hand_verts.dtype)
+    return torch.stack(losses).mean()
+
+
+def temporal_loss(delta_se3: torch.Tensor) -> torch.Tensor:
+    """L_temp: (T, 6) → mean over t of ‖δθ_t - δθ_{t-1}‖²."""
+    if delta_se3.shape[0] < 2:
+        return torch.zeros((), device=delta_se3.device, dtype=delta_se3.dtype)
+    diff = delta_se3[1:] - delta_se3[:-1]
+    return (diff * diff).sum(dim=-1).mean()
+
+
+@dataclass
+class RefineResult:
+    refined_V: np.ndarray         # (T, N, 3) float32 — 优化后的 hand vertex
+    delta_se3: np.ndarray         # (T, 6) float32 — [omega(3), t(3)]
+    loss_contact: np.ndarray      # (T,) float32 — per-frame contact loss (diagnostic)
+    loss_temp: float              # 标量 L_temp 平均
+    loss_pen: float               # 0 here; Step 6 加
+    converged: bool               # LBFGS 是否正常结束 (无 NaN/RuntimeError)
+    final_loss: float             # closure 最终 loss
+
+
+def refine_window(
+    V_init: np.ndarray,           # (T, N, 3) hand vertex initial (camera frame, m)
+    obj_pcd: np.ndarray,          # (T, K, P, 3) NaN-padded multi-object pcd
+    contact_mask: np.ndarray,     # (T,) bool
+    thr_close: float = 0.008,
+    lambda_contact: float = 1.0,
+    lambda_temp: float = 0.1,
+    lbfgs_steps: int = 20,
+    lbfgs_max_eval: int = 25,
+    device: str = "cpu",
+) -> RefineResult:
+    """LBFGS 窗口 refine. 非 contact 帧 δθ 也参与 L_temp 但不进 L_contact.
+
+    Args:
+        V_init: (T, N, 3) hand vertex 初始位置 (camera frame, 米).
+        obj_pcd: (T, K, P, 3) NaN-padded multi-object 点云.
+        contact_mask: (T,) bool, True = 该帧参与 L_contact.
+        thr_close, lambda_*, lbfgs_*: opt 超参.
+        device: "cpu" | "cuda".
+    """
+    T, N, _ = V_init.shape
+    if obj_pcd.shape[0] != T:
+        raise ValueError(f"frame count mismatch: V={T} obj={obj_pcd.shape[0]}")
+    if contact_mask.shape != (T,):
+        raise ValueError(f"contact_mask must be ({T},), got {contact_mask.shape}")
+
+    device_t = torch.device(device)
+    dtype = torch.float32
+
+    K, P = obj_pcd.shape[1], obj_pcd.shape[2]
+    obj_flat = obj_pcd.reshape(T, K * P, 3).astype(np.float32, copy=False)
+
+    V_t = torch.tensor(V_init.astype(np.float32, copy=False), dtype=dtype, device=device_t)
+    obj_t = torch.tensor(obj_flat, dtype=dtype, device=device_t)
+    contact_t = torch.tensor(contact_mask, dtype=torch.bool, device=device_t)
+
+    delta = torch.zeros(T, 6, dtype=dtype, device=device_t, requires_grad=True)
+
+    optimizer = torch.optim.LBFGS(
+        [delta],
+        max_iter=lbfgs_steps,
+        max_eval=lbfgs_steps * lbfgs_max_eval,   # 给 line search 足够 budget
+        tolerance_grad=1e-7,
+        tolerance_change=1e-9,
+        line_search_fn="strong_wolfe",
+    )
+
+    last_loss = [float("nan")]
+
+    def closure():
+        optimizer.zero_grad()
+        omega, t = delta[:, :3], delta[:, 3:]
+        R, _ = se3_exp(omega, t)
+        V_ref = apply_se3(V_t, R, t)
+        L_c = nearest_point_loss(V_ref, obj_t, contact_t, thr_close)
+        L_t = temporal_loss(delta)
+        loss = lambda_contact * L_c + lambda_temp * L_t
+        loss.backward()
+        last_loss[0] = float(loss.item())
+        return loss
+
+    converged = True
+    try:
+        optimizer.step(closure)
+    except RuntimeError:
+        converged = False
+        last_loss[0] = float("nan")
+
+    with torch.no_grad():
+        omega_f, t_f = delta[:, :3], delta[:, 3:]
+        R_f, _ = se3_exp(omega_f, t_f)
+        V_refined_t = apply_se3(V_t, R_f, t_f)
+        V_refined = V_refined_t.cpu().numpy().astype(np.float32)
+        L_temp_val = float(temporal_loss(delta).item())
+
+    # Per-frame contact loss for diagnostic (numpy, after optimization).
+    per_frame = np.zeros(T, dtype=np.float32)
+    for ti in range(T):
+        if not bool(contact_mask[ti]):
+            continue
+        o = obj_flat[ti]
+        mask = ~np.isnan(o[:, 0])
+        if not mask.any():
+            continue
+        o_valid = o[mask]
+        diff = V_refined[ti, :, None, :] - o_valid[None, :, :]
+        d_min = np.sqrt(np.maximum((diff * diff).sum(-1).min(-1), 1e-24))
+        per_frame[ti] = float(np.maximum(d_min - thr_close, 0.0).mean())
+
+    return RefineResult(
+        refined_V=V_refined,
+        delta_se3=delta.detach().cpu().numpy().astype(np.float32),
+        loss_contact=per_frame,
+        loss_temp=L_temp_val,
+        loss_pen=0.0,
+        converged=converged,
+        final_loss=last_loss[0],
+    )
