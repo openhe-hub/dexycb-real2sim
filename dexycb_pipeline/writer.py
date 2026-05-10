@@ -16,6 +16,11 @@ Schema (one file per (session, camera, source) → outputs/{session_id}_{serial}
   /handpose/degraded[N]      bool
   /landmarks_3d/L3_metric[N,21,3] float64
   /landmarks_3d/valid[N,21]  bool
+  /objects/seg[N,H,W]        uint8      # optional, SAM2/GD-SAM2 per-frame labels
+  /objects/object_ids[K]     int32
+  /objects/pcd_points[N,K,P,3] float32  # NaN-padded camera-frame object pcd
+  /objects/pcd_valid[N,K,P]  bool
+  /objects/pcd_counts[N,K]   int32      # count before padding / max-points cap
   /eval/pos_err_m[N]         float64    # 仅 source=mediapipe 且配对 GT 存在时填
   /eval/rot_err_deg[N]       float64
 """
@@ -27,6 +32,8 @@ from typing import Optional, Tuple
 
 import h5py
 import numpy as np
+
+from .object_pcd import ObjectOutputs
 
 
 @dataclass
@@ -53,6 +60,7 @@ class RunOutputs:
     L3_metric: np.ndarray         # (N, 21, 3) float64
     L3_valid: np.ndarray          # (N, 21) bool
 
+    objects: Optional[ObjectOutputs] = None
     pos_err_m: Optional[np.ndarray] = None    # (N,) float64
     rot_err_deg: Optional[np.ndarray] = None  # (N,) float64
 
@@ -91,6 +99,37 @@ def write_h5(out_path: Path, run: RunOutputs) -> None:
         lm.create_dataset("L3_metric", data=run.L3_metric.astype(np.float64))
         lm.create_dataset("valid", data=run.L3_valid.astype(bool))
 
+        if run.objects is not None:
+            obj = f.create_group("objects")
+            obj.attrs["source"] = run.objects.source
+            obj.attrs["depth_filter_mm"] = float(run.objects.depth_filter_mm)
+            obj.attrs["max_points"] = int(run.objects.max_points)
+            obj.create_dataset("object_ids", data=run.objects.object_ids.astype(np.int32))
+            obj.create_dataset(
+                "seg",
+                data=run.objects.seg.astype(np.uint8),
+                compression="gzip",
+                compression_opts=4,
+            )
+            obj.create_dataset(
+                "pcd_points",
+                data=run.objects.pcd_points.astype(np.float32),
+                compression="gzip",
+                compression_opts=4,
+            )
+            obj.create_dataset(
+                "pcd_valid",
+                data=run.objects.pcd_valid.astype(bool),
+                compression="gzip",
+                compression_opts=4,
+            )
+            obj.create_dataset(
+                "pcd_counts",
+                data=run.objects.pcd_counts.astype(np.int32),
+                compression="gzip",
+                compression_opts=4,
+            )
+
         ev = f.create_group("eval")
         if run.pos_err_m is not None:
             ev.create_dataset("pos_err_m", data=run.pos_err_m.astype(np.float64))
@@ -102,6 +141,20 @@ def read_h5_as_run(path: Path) -> RunOutputs:
     """读回一个 H5 当 RunOutputs (用于 paired GT eval)."""
     with h5py.File(path, "r") as f:
         m = f["meta"]
+        objects = None
+        if "objects" in f:
+            obj = f["objects"]
+            objects = ObjectOutputs(
+                source=str(obj.attrs["source"]),
+                object_ids=obj["object_ids"][...],
+                seg=obj["seg"][...],
+                pcd_points=obj["pcd_points"][...],
+                pcd_valid=obj["pcd_valid"][...],
+                pcd_counts=obj["pcd_counts"][...],
+                depth_filter_mm=float(obj.attrs["depth_filter_mm"]),
+                max_points=int(obj.attrs["max_points"]),
+            )
+
         run = RunOutputs(
             session_id=str(m.attrs["session_id"]),
             camera_serial=str(m.attrs["camera_serial"]),
@@ -122,6 +175,7 @@ def read_h5_as_run(path: Path) -> RunOutputs:
             degraded=f["handpose/degraded"][...],
             L3_metric=f["landmarks_3d/L3_metric"][...],
             L3_valid=f["landmarks_3d/valid"][...],
+            objects=objects,
             pos_err_m=f["eval/pos_err_m"][...] if "eval/pos_err_m" in f else None,
             rot_err_deg=f["eval/rot_err_deg"][...] if "eval/rot_err_deg" in f else None,
         )

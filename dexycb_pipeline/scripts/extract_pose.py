@@ -49,6 +49,8 @@ def _load_config(config_path: Path, dex_ycb_dir: Path,
     hamer = cfg_dict.get("hamer") or {}
     hamer_root = hamer.get("root")
     hamer_ckpt = hamer.get("checkpoint_path")
+    objects = cfg_dict.get("objects") or {}
+    sam2_mask_path = objects.get("sam2_mask_path")
 
     return PipelineConfig(
         dex_ycb_dir=dex_ycb_dir,
@@ -68,6 +70,11 @@ def _load_config(config_path: Path, dex_ycb_dir: Path,
         hamer_device=str(hamer.get("device", "cuda")),
         hamer_bbox_rescale=float(hamer.get("bbox_rescale", 2.5)),
         hamer_mp_min_confidence=float(hamer.get("mp_min_confidence", 0.3)),
+        object_sam2_mask_path=Path(sam2_mask_path).expanduser() if sam2_mask_path else None,
+        object_source=str(objects.get("source", "sam2")),
+        object_depth_filter_mm=float(objects.get("depth_filter_mm", 50.0)),
+        object_max_points=int(objects.get("max_points", 1024)),
+        object_fps_candidate_limit=int(objects.get("fps_candidate_limit", 4096)),
     )
 
 
@@ -84,6 +91,15 @@ def main() -> int:
                     help="可选: 覆盖配置 (e.g. configs/calibrated.yaml). "
                          "顶层 section 深度合并到 --config")
     ap.add_argument("--out", default="outputs/")
+    ap.add_argument("--sam2-mask", default=None,
+                    help="可选: Phase 3 输出的 *_sam2.npz / *_gd_sam2.npz; "
+                         "写入 /objects/seg 并生成 /objects/pcd_*")
+    ap.add_argument("--object-source", default=None,
+                    help="写入 /objects attrs 的 source, 默认取 config objects.source")
+    ap.add_argument("--object-depth-filter-mm", type=float, default=None,
+                    help="覆盖 objects.depth_filter_mm")
+    ap.add_argument("--object-max-points", type=int, default=None,
+                    help="覆盖 objects.max_points")
     args = ap.parse_args()
 
     dex_ycb_dir = Path(args.dex_ycb_dir).expanduser().resolve()
@@ -98,13 +114,31 @@ def main() -> int:
 
     override_path = Path(args.override).expanduser().resolve() if args.override else None
     cfg = _load_config(config_path, dex_ycb_dir, override_path=override_path)
+    if args.sam2_mask:
+        cfg.object_sam2_mask_path = Path(args.sam2_mask).expanduser().resolve()
+    if args.object_source:
+        cfg.object_source = args.object_source
+    if args.object_depth_filter_mm is not None:
+        cfg.object_depth_filter_mm = float(args.object_depth_filter_mm)
+    if args.object_max_points is not None:
+        cfg.object_max_points = int(args.object_max_points)
     out_path = out_dir / "h5" / args.source / f"{session_dir.name}_{args.camera}_{args.source}.h5"
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     print(f"[run] {session_dir.name} / cam {args.camera} / source {args.source}")
+    if cfg.object_sam2_mask_path is not None:
+        print(f"  objects from {cfg.object_sam2_mask_path} "
+              f"(max_points={cfg.object_max_points}, "
+              f"depth_filter={cfg.object_depth_filter_mm:g}mm)")
     run = run_one(session_dir, args.camera, args.source, cfg)
     print(f"  N frames={len(run.frame_idx)}, valid={int(run.valid.sum())}/{len(run.valid)}, "
           f"degraded={int(run.degraded.sum())}")
+    if run.objects is not None:
+        counts = run.objects.pcd_counts
+        nonempty = int((counts > 0).sum())
+        total = int(counts.size)
+        print(f"  objects={run.objects.object_ids.tolist()} "
+              f"pcd_nonempty={nonempty}/{total}")
 
     # source=mediapipe / hamer 时配对 GT eval.
     if args.source in ("mediapipe", "hamer"):

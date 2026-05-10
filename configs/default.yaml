@@ -22,4 +22,10 @@ hamer:
   device: cuda
   bbox_rescale: 2.5                   # MP bbox 周围扩 2.5x 给 HaMeR 上下文 (demo 默认 2.0)
   mp_min_confidence: 0.3
+objects:
+  sam2_mask_path: null                 # 可选: tools/phase3 产出的 *_sam2.npz / *_gd_sam2.npz
+  source: sam2
+  depth_filter_mm: 50.0                # |z - median(z)| 过滤, 去掉边缘背景/手部误包含点
+  max_points: 1024                     # 每帧每物体输出固定上限, H5 中 NaN padding
+  fps_candidate_limit: 4096            # 大 mask 先确定性降到候选集再 farthest-point sample
 fps: 30.0

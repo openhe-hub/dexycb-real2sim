@@ -21,6 +21,7 @@ from .mapping import (
     compute_pinch_ratio,
     compute_position,
 )
+from .object_pcd import ObjectOutputs, build_frame_object_pcd, load_sam2_npz
 from .writer import RunOutputs
 
 
@@ -57,6 +58,14 @@ class PipelineConfig:
     hamer_bbox_rescale: float = 2.5
     hamer_mp_min_confidence: float = 0.3
 
+    # Objects (Phase 3). SAM2 itself is produced by tools/phase3; the core
+    # pipeline consumes that mask and lifts it into IP-ready point clouds.
+    object_sam2_mask_path: Optional[Path] = None
+    object_source: str = "sam2"
+    object_depth_filter_mm: float = 50.0
+    object_max_points: int = 1024
+    object_fps_candidate_limit: int = 4096
+
 
 def _pick_detector(source: str, cfg: PipelineConfig):
     if source == "gt":
@@ -91,6 +100,11 @@ def run_one(session_dir: Path, camera_serial: str, source: str,
     position_l, ratio_l, degraded_l = [], [], []
     R_l, L3_l, L3_valid_l = [], [], []
     mano_side, K_color = None, None
+    object_seg_all, object_ids = None, None
+    object_points_l, object_valid_l, object_counts_l = [], [], []
+
+    if cfg.object_sam2_mask_path is not None:
+        object_seg_all, object_ids = load_sam2_npz(cfg.object_sam2_mask_path)
 
     for frame in iter_frames(session_dir, camera_serial, cfg.dex_ycb_dir, cfg.fps):
         if mano_side is None:
@@ -124,6 +138,25 @@ def run_one(session_dir: Path, camera_serial: str, source: str,
         L3_l.append(det.L3)
         L3_valid_l.append(det.valid)
 
+        if object_seg_all is not None:
+            if frame.frame_idx >= len(object_seg_all):
+                raise ValueError(
+                    f"SAM2 seg has {len(object_seg_all)} frames, "
+                    f"but loader reached frame_idx={frame.frame_idx}"
+                )
+            pcd_points, pcd_valid, pcd_counts = build_frame_object_pcd(
+                frame.depth_mm,
+                object_seg_all[frame.frame_idx],
+                object_ids,
+                frame.K_color,
+                max_points=cfg.object_max_points,
+                depth_filter_mm=cfg.object_depth_filter_mm,
+                fps_candidate_limit=cfg.object_fps_candidate_limit,
+            )
+            object_points_l.append(pcd_points)
+            object_valid_l.append(pcd_valid)
+            object_counts_l.append(pcd_counts)
+
     frame_idx = np.asarray(frame_idx_l, dtype=np.int32)
     t_sec = np.asarray(t_sec_l, dtype=np.float64)
     position_raw = np.asarray(position_l, dtype=np.float64)
@@ -132,6 +165,23 @@ def run_one(session_dir: Path, camera_serial: str, source: str,
     R_raw = np.stack(R_l, axis=0)
     L3_stack = np.stack(L3_l, axis=0).astype(np.float64)
     L3_valid_stack = np.stack(L3_valid_l, axis=0).astype(bool)
+    objects = None
+    if object_seg_all is not None:
+        if len(object_points_l) != len(frame_idx_l):
+            raise ValueError(
+                f"object frame count mismatch: pcd={len(object_points_l)} "
+                f"frames={len(frame_idx_l)}"
+            )
+        objects = ObjectOutputs(
+            source=cfg.object_source,
+            object_ids=object_ids.astype(np.int32, copy=False),
+            seg=object_seg_all[frame_idx].astype(np.uint8, copy=False),
+            pcd_points=np.stack(object_points_l, axis=0),
+            pcd_valid=np.stack(object_valid_l, axis=0),
+            pcd_counts=np.stack(object_counts_l, axis=0),
+            depth_filter_mm=float(cfg.object_depth_filter_mm),
+            max_points=int(cfg.object_max_points),
+        )
 
     # Single validity mask: 整 pipeline 共用.
     anchor_valid_per_frame = L3_valid_stack[:, ANCHOR_IDX].all(axis=1)
@@ -185,6 +235,7 @@ def run_one(session_dir: Path, camera_serial: str, source: str,
         degraded=degraded,
         L3_metric=L3_stack,
         L3_valid=L3_valid_stack,
+        objects=objects,
     )
 
 
